@@ -175,6 +175,30 @@ SERVER="$ROOT/server"
 # One fixed project name, so the server is the same Docker project whatever the folder is called.
 export SKATECRAFT_SERVER_PROJECT=${SKATECRAFT_SERVER_PROJECT:-world-of-skatecraft}
 compose() { docker compose -p "$SKATECRAFT_SERVER_PROJECT" --project-directory "$SERVER" -f "$SERVER/compose.yaml" "$@"; }
+# The pulled images refuse to start unless compose.yaml matches vmangos-deploy version 1:
+# VMANGOS_DEPLOY_VERSION=1 on database/realmd/mangosd, no `user:` on the servers, and the
+# database login taken from VMANGOS_DATABASE_USER / VMANGOS_DATABASE_PASSWORD.
+update_compose_for_deploy_v1() {
+    python3 - "$SERVER/compose.yaml" "$(id -u)" "$(id -g)" <<'PY'
+import pathlib, re, sys
+path, uid, gid = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+text = path.read_text()
+if "VMANGOS_DEPLOY_VERSION=" in text and "VMANGOS_DATABASE_USER=" in text and not re.search(r"(?m)^\s+user:\s*\d+:\d+", text):
+    raise SystemExit(0)
+text = re.sub(r"(?m)^\s+user:\s*\d+:\d+\n", "", text)
+text = text.replace("    environment:\n      - TZ=", "    environment:\n      - VMANGOS_DEPLOY_VERSION=1\n      - TZ=")
+server_env = (
+    f"      - VMANGOS_UID={uid}\n"
+    f"      - VMANGOS_GID={gid}\n"
+    "      - VMANGOS_DATABASE_USER=mangos\n"
+    "      - VMANGOS_DATABASE_PASSWORD=mangos\n"
+)
+if "VMANGOS_DATABASE_USER=" not in text:
+    text = re.sub(r"(?m)^(      - TZ=[^\n]*)(\n)(\n  mangosd:)", r"\1\2" + server_env + r"\2\3", text)
+    text = re.sub(r"(?m)^(      - TZ=[^\n]*)(\n)(\n  #)", r"\1\2" + server_env + r"\2\3", text)
+path.write_text(text)
+PY
+}
 if [ ! -f "$SERVER/compose.yaml" ]; then
     step "Setting up the local vmangos server"
     [ -d "$SERVER/.git" ] || git clone --quiet "$SERVER_URL" "$SERVER"
@@ -182,15 +206,18 @@ if [ ! -f "$SERVER/compose.yaml" ]; then
     cp "$SERVER/config/mangosd.conf.example" "$SERVER/config/mangosd.conf"
     cp "$SERVER/config/realmd.conf.example" "$SERVER/config/realmd.conf"
     TZ_NAME=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo Etc/UTC)
-    sed -e "s#TZ=Etc/UTC#TZ=${TZ_NAME}#" -e "s#user: 1000:1000#user: $(id -u):$(id -g)#" \
+    sed -e "s#TZ=Etc/UTC#TZ=${TZ_NAME}#" \
         "$SERVER/compose.yaml.example" > "$SERVER/compose.yaml"
 fi
+[ -f "$SERVER/compose.yaml" ] && update_compose_for_deploy_v1
 if [ ! -d "$SERVER/storage/mangosd/extracted-data/maps" ]; then
     step "Extracting server maps from your WoW client (this takes HOURS; leave it running)"
     docker pull --quiet "$SERVER_IMAGE" >/dev/null
-    docker run --rm --user "$(id -u):$(id -g)" \
+    docker run --rm \
+        -e VMANGOS_DEPLOY_VERSION=1 \
+        -e VMANGOS_UID="$(id -u)" -e VMANGOS_GID="$(id -g)" \
         -v "$(realpath "$ROOT/WoW")":/opt/vmangos/storage/client-data \
-        -v "$SERVER/storage/mangosd/extracted-data":/opt/vmangos/storage/extracted-data \
+        -v "$SERVER/storage/mangosd/extracted-data":/opt/vmangos/storage/data \
         "$SERVER_IMAGE" extract-client-data </dev/null ||
         die "map extraction failed (see the lines above)"
 fi

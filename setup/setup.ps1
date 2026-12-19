@@ -168,6 +168,28 @@ if (-not (Test-Path (Join-Path $Root 'skate-audio\pop_1.wav'))) {
 $Server = Join-Path $Root 'server'
 $Compose = Join-Path $Server 'compose.yaml'
 function Invoke-Compose { & docker compose -p $env:SKATECRAFT_SERVER_PROJECT --project-directory $Server -f $Compose @args }
+# The pulled images refuse to start unless compose.yaml matches vmangos-deploy version 1:
+# VMANGOS_DEPLOY_VERSION=1 on database/realmd/mangosd, no `user:` on the servers, and the
+# database login taken from VMANGOS_DATABASE_USER / VMANGOS_DATABASE_PASSWORD.
+function Update-ComposeForDeployV1 {
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    $text = [System.IO.File]::ReadAllText($Compose)
+    if ($text -match 'VMANGOS_DEPLOY_VERSION=' -and $text -match 'VMANGOS_DATABASE_USER=' -and $text -notmatch '(?m)^\s+user:\s*\d+:\d+') { return }
+    $text = $text -replace '(?m)^(\s+)user:\s*\d+:\d+\r?\n', ''
+    $text = $text.Replace("    environment:`r`n      - TZ=", "    environment:`r`n      - VMANGOS_DEPLOY_VERSION=1`r`n      - TZ=")
+    $text = $text.Replace("    environment:`n      - TZ=", "    environment:`n      - VMANGOS_DEPLOY_VERSION=1`n      - TZ=")
+    $serverEnv = @"
+      - VMANGOS_UID=1000
+      - VMANGOS_GID=1000
+      - VMANGOS_DATABASE_USER=mangos
+      - VMANGOS_DATABASE_PASSWORD=mangos
+"@
+    if ($text -notmatch 'VMANGOS_DATABASE_USER=') {
+        $text = [regex]::Replace($text, '(?m)^(      - TZ=Etc/UTC[^\r\n]*)(\r?\n)(\r?\n  mangosd:)', "`$1`$2$serverEnv`$2`$3")
+        $text = [regex]::Replace($text, '(?m)^(      - TZ=Etc/UTC[^\r\n]*)(\r?\n)(\r?\n  #)', "`$1`$2$serverEnv`$2`$3")
+    }
+    [System.IO.File]::WriteAllText($Compose, $text, $utf8)
+}
 if (-not (Test-Path $Compose)) {
     Step 'Setting up the local vmangos server'
     if (-not (Test-Path (Join-Path $Server '.git'))) { Invoke-Native 'cloning vmangos-deploy' { git clone --quiet $ServerUrl $Server } }
@@ -177,6 +199,7 @@ if (-not (Test-Path $Compose)) {
     # The example's `user:` lines only matter on Linux hosts; its time zone stays UTC.
     Copy-Item (Join-Path $Server 'compose.yaml.example') $Compose
 }
+if (Test-Path $Compose) { Update-ComposeForDeployV1 }
 if (-not (Test-Path (Join-Path $Server 'storage\mangosd\extracted-data\maps'))) {
     Step 'Extracting server maps from your WoW client (this takes HOURS; leave it running)'
     Invoke-Native 'pulling the server images' { Invoke-Compose pull --quiet }
@@ -184,8 +207,11 @@ if (-not (Test-Path (Join-Path $Server 'storage\mangosd\extracted-data\maps'))) 
     if (-not $WowDir) { $WowDir = (Get-Content (Join-Path $State 'wow-path') -Raw).Trim() }
     $Extracted = Join-Path $Server 'storage\mangosd\extracted-data'
     Invoke-Native 'map extraction' {
-        docker run --rm -v "${WowDir}:/opt/vmangos/storage/client-data" `
-            -v "${Extracted}:/opt/vmangos/storage/extracted-data" $ServerImage extract-client-data
+        docker run --rm `
+            -e VMANGOS_DEPLOY_VERSION=1 `
+            -v "${WowDir}:/opt/vmangos/storage/client-data" `
+            -v "${Extracted}:/opt/vmangos/storage/data" `
+            $ServerImage extract-client-data
     }
 }
 Step 'Starting the server'
